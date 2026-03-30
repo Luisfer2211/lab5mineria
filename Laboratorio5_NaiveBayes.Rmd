@@ -1,0 +1,1200 @@
+---
+title: "Laboratorio 5 - Naive Bayes"
+author: "Pablo Cabrera, Luis Palacios, Pablo Méndez"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    highlight: tango
+    code_folding: show
+  word_document:
+    toc: true
+  pdf_document:
+    toc: true
+subtitle: Minería de Datos – SmartStay Advisors
+---
+
+```{r setup, include=FALSE}
+# Salida Word usa Laboratorio5_NaiveBayes_files/figure-docx/; si no existe, png() falla.
+for (d in c(
+  file.path("Laboratorio5_NaiveBayes_files", "figure-docx"),
+  file.path("Laboratorio5_NaiveBayes_files", "figure-html")
+)) {
+  dir.create(d, recursive = TRUE, showWarnings = FALSE)
+}
+
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 6)
+```
+
+---
+
+# Introducción
+
+SmartStay Advisors continúa su proceso de consultoría para mejorar la estimación
+de precios y la clasificación de propiedades en Airbnb. En esta tercera entrega se
+aplica el algoritmo de **Bayes Ingenuo (Naive Bayes)** para dos tareas:
+
+1. **Regresión:** Predicción del precio por noche (variable continua).
+2. **Clasificación:** Predicción de la categoría de precio (Económica, Intermedia, Cara).
+
+Los resultados se comparan con los modelos de Regresión Lineal, Árbol de Regresión
+y Random Forest obtenidos en entregas anteriores, usando exactamente los mismos
+conjuntos de entrenamiento y prueba para garantizar una comparación válida.
+
+---
+
+# Marco Teórico
+
+## Naive Bayes: Fundamentos
+
+El clasificador de **Bayes Ingenuo** aplica el Teorema de Bayes asumiendo
+**independencia condicional** entre los predictores dada la clase:
+
+$$P(C_k | x_1, \ldots, x_n) \propto P(C_k) \prod_{i=1}^{n} P(x_i | C_k)$$
+
+donde $P(C_k)$ es la probabilidad a priori de la clase $k$ y $P(x_i | C_k)$ es
+la verosimilitud del predictor $x_i$ dada la clase.
+
+### Tipos de Naive Bayes según el tipo de variable
+
+- **Gaussiano:** Asume que los predictores continuos siguen una distribución normal
+  dentro de cada clase. Es el más usado cuando los predictores son variables numéricas.
+- **Multinomial:** Para predictores de conteo (ej. frecuencias de palabras).
+- **Bernoulli:** Para predictores binarios.
+
+En este laboratorio se usa la variante **Gaussiana** (parámetro `usekernel = FALSE`)
+y la variante de **estimación por núcleo (kernel density)** (`usekernel = TRUE`)
+para los predictores continuos.
+
+### Hiperparámetros principales
+
+- **Laplace smoothing (adjust):** Suma una constante a los conteos para evitar
+  probabilidades cero cuando una combinación predictor-clase no aparece en
+  entrenamiento. Valores típicos: 0 (sin suavizado), 0.5, 1, 2.
+- **usekernel:** Si es `TRUE`, estima la densidad de variables continuas con
+  estimación de núcleo (más flexible) en vez de asumir normalidad.
+- **bw.adjust:** Factor de ajuste del ancho de banda del kernel.
+
+### Ventajas y Desventajas
+
+**Ventajas:**
+- Extremadamente rápido en entrenamiento y predicción (O(n·p))
+- Requiere pocos datos para estimar los parámetros
+- Funciona bien con muchas variables y datasets grandes
+- Robusto ante irrelevantes (las probabilidades casi nulas las cancela)
+
+**Desventajas:**
+- El supuesto de independencia condicional raramente se cumple en la práctica
+- Puede producir estimaciones de probabilidad mal calibradas
+- No captura interacciones entre variables
+- Variables continuas con distribución muy asimétrica pueden violar el supuesto gaussiano
+
+---
+
+# 1. Librerías y Carga de Datos
+
+```{r librerias}
+# install.packages(c("e1071","caret","ggplot2","dplyr","Metrics",
+#                    "tidyr","tibble","randomForest","rpart","gridExtra"))
+library(e1071)          # naiveBayes
+library(caret)          # confusionMatrix, createDataPartition, createFolds
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(tibble)
+library(Metrics)        # rmse, mae
+library(rpart)          # para reproducir árbol de Lab 4
+library(randomForest)   # para reproducir RF de Lab 4
+library(gridExtra)      # grid.arrange para paneles de gráficos
+library(knitr)
+
+set.seed(42)
+```
+
+```{r carga}
+load("listings.RData")
+df <- listings
+cat("Dimensiones originales:", nrow(df), "filas x", ncol(df), "columnas\n")
+```
+
+---
+
+# 2. Limpieza y Preparación de Datos
+
+> **Nota:** Este pipeline es idéntico al del Laboratorio 4 para garantizar que los
+> modelos se comparen bajo las mismas condiciones.
+
+## 2.1 Limpiar la variable price
+
+```{r limpiar_precio}
+df$price_num <- as.numeric(gsub("[$,]", "", df$price))
+df_clean     <- df %>% filter(!is.na(price_num))
+
+cat("Registros con precio válido:", nrow(df_clean), "\n")
+cat("Registros eliminados (NA en precio):", nrow(df) - nrow(df_clean), "\n")
+```
+
+## 2.2 Eliminar outliers extremos de precio
+
+```{r outliers}
+p99      <- quantile(df_clean$price_num, 0.99)
+cat("Percentil 99 del precio: $", p99, "\n")
+
+df_clean <- df_clean %>% filter(price_num <= p99 & price_num >= 8)
+cat("Registros tras filtrar outliers:", nrow(df_clean), "\n")
+```
+
+## 2.3 Simplificar property_type
+
+```{r simplificar_property}
+simplificar_property_type <- function(x) {
+  x      <- as.character(x)
+  result <- rep("Other", length(x))
+  result[grepl("Entire home|Entire rental|Entire condo|Entire villa|Entire cottage|Entire cabin|Entire bungalow|Entire guesthouse|Entire guest suite|Entire townhouse|Entire loft", x)] <- "Entire_home"
+  result[grepl("Private room", x)]                 <- "Private_room"
+  result[grepl("Shared room",  x)]                 <- "Shared_room"
+  result[grepl("Hotel|Boutique|hostel|Hostel", x)] <- "Hotel"
+  return(as.factor(result))
+}
+```
+
+## 2.4 Selección de variables predictoras
+
+```{r seleccion_vars}
+df_clean <- df_clean %>%
+  mutate(
+    host_is_superhost        = ifelse(host_is_superhost      == "t", 1, 0),
+    instant_bookable         = ifelse(instant_bookable       == "t", 1, 0),
+    host_identity_verified   = ifelse(host_identity_verified == "t", 1, 0),
+    host_acceptance_rate_num = as.numeric(gsub("%", "", host_acceptance_rate)),
+    host_response_rate_num   = as.numeric(gsub("%", "", host_response_rate)),
+    property_type_simple     = simplificar_property_type(property_type)
+  )
+
+vars_modelo <- c(
+  "price_num",
+  "accommodates", "bathrooms", "bedrooms", "beds",
+  "room_type", "property_type_simple",
+  "minimum_nights", "availability_365",
+  "city",
+  "host_is_superhost", "host_identity_verified",
+  "host_acceptance_rate_num", "host_listings_count",
+  "number_of_reviews", "reviews_per_month",
+  "review_scores_rating", "review_scores_cleanliness",
+  "review_scores_location", "review_scores_value",
+  "instant_bookable"
+)
+
+df_model <- df_clean %>%
+  select(all_of(vars_modelo)) %>%
+  mutate(
+    room_type            = as.factor(room_type),
+    property_type_simple = as.factor(property_type_simple),
+    city                 = as.factor(city)
+  ) %>%
+  mutate(across(where(is.numeric),
+                ~ ifelse(is.na(.), median(., na.rm = TRUE), .)))
+
+cat("Variables en el modelo:", ncol(df_model), "\n")
+cat("Observaciones disponibles:", nrow(df_model), "\n")
+```
+
+---
+
+# 3. Variable Respuesta Categórica
+
+## 3.1 Creación de la variable categoria_precio
+
+Se usan los mismos percentiles 33 y 66 del Laboratorio 4 para mantener la
+coherencia y permitir comparaciones válidas.
+
+```{r crear_categoria}
+p33_val <- quantile(df_model$price_num, 0.33)
+p66_val <- quantile(df_model$price_num, 0.66)
+
+cat("Punto de corte Económica/Intermedia: $", round(p33_val), "\n")
+cat("Punto de corte Intermedia/Cara:      $", round(p66_val), "\n")
+
+df_model <- df_model %>%
+  mutate(categoria_precio = case_when(
+    price_num <= p33_val ~ "Economica",
+    price_num <= p66_val ~ "Intermedia",
+    TRUE                  ~ "Cara"
+  ) %>% factor(levels = c("Economica", "Intermedia", "Cara")))
+
+tabla_cat <- table(df_model$categoria_precio)
+prop_cat  <- prop.table(tabla_cat) * 100
+
+knitr::kable(
+  data.frame(
+    Categoria  = names(tabla_cat),
+    N          = as.integer(tabla_cat),
+    Porcentaje = round(as.numeric(prop_cat), 1),
+    Limite_Inf = c("$8",
+                   paste0("$", round(p33_val) + 1),
+                   paste0("$", round(p66_val) + 1)),
+    Limite_Sup = c(paste0("$", round(p33_val)),
+                   paste0("$", round(p66_val)),
+                   paste0("$", round(p99)))
+  ),
+  caption = "Tabla 1. Distribución de la variable categórica de precio"
+)
+```
+
+---
+
+# 4. División Train / Test
+
+> **Importante:** Se usa exactamente la misma semilla (`set.seed(42)`) y la misma
+> proporción 70/30 que en los laboratorios anteriores para que todos los algoritmos
+> sean comparados en igualdad de condiciones.
+
+```{r split}
+idx        <- createDataPartition(df_model$price_num, p = 0.70, list = FALSE)
+train_data <- df_model[ idx, ]
+test_data  <- df_model[-idx, ]
+
+cat("Entrenamiento:", nrow(train_data), "observaciones\n")
+cat("Prueba:       ", nrow(test_data),  "observaciones\n")
+
+# Verificar distribución de categorías en ambos conjuntos
+cat("\nDistribución de categorías – Entrenamiento:\n")
+print(round(prop.table(table(train_data$categoria_precio)) * 100, 1))
+cat("\nDistribución de categorías – Prueba:\n")
+print(round(prop.table(table(test_data$categoria_precio)) * 100, 1))
+```
+
+---
+
+# 5. Preparación Específica para Naive Bayes
+
+Naive Bayes en `e1071` acepta predictores numéricos continuos (asumiendo distribución
+Gaussiana) y factores (estimando probabilidades discretas). Sin embargo, para el
+modelo de **regresión** necesitamos una estrategia adicional: discretizar el precio
+en bins y luego reconvertir las predicciones a valores numéricos usando el punto
+medio de cada bin.
+
+## 5.1 Discretización del precio en bins (para el modelo de regresión)
+
+```{r discretizar_precio}
+# Crear 15 bins de igual frecuencia sobre el precio de entrenamiento
+n_bins    <- 15
+breaks_nb <- quantile(train_data$price_num,
+                      probs = seq(0, 1, length.out = n_bins + 1),
+                      na.rm = TRUE)
+
+# Asegurarse de que los breaks sean únicos
+breaks_nb <- unique(breaks_nb)
+n_bins    <- length(breaks_nb) - 1
+
+train_data <- train_data %>%
+  mutate(price_bin = cut(price_num, breaks = breaks_nb,
+                         include.lowest = TRUE, labels = FALSE))
+
+test_data <- test_data %>%
+  mutate(price_bin = cut(price_num, breaks = breaks_nb,
+                         include.lowest = TRUE, labels = FALSE))
+
+# Calcular punto medio de cada bin (para reconvertir predicciones a numérico)
+bin_midpoints <- sapply(1:n_bins, function(i) {
+  (breaks_nb[i] + breaks_nb[i + 1]) / 2
+})
+
+cat("Número de bins de precio:", n_bins, "\n")
+cat("Rango de precios por bin:\n")
+for (i in 1:n_bins) {
+  cat(sprintf("  Bin %2d: $%6.0f – $%6.0f  (punto medio: $%6.0f)\n",
+              i, breaks_nb[i], breaks_nb[i+1], bin_midpoints[i]))
+}
+```
+
+## 5.2 Preparar datasets: factores alineados
+
+```{r preparar_nb_data}
+# Variables a usar: excluir price_num, precio_bin y categoria_precio del lado predictor
+# Para regresión NB: predecir price_bin
+# Para clasificación NB: predecir categoria_precio
+
+# Alinear niveles de factores entre train y test
+for (col in names(train_data)) {
+  if (is.factor(train_data[[col]])) {
+    test_data[[col]] <- factor(test_data[[col]],
+                               levels = levels(train_data[[col]]))
+  }
+}
+
+# Convertir price_bin a factor
+train_data$price_bin <- as.factor(train_data$price_bin)
+test_data$price_bin  <- as.factor(test_data$price_bin)
+
+cat("Distribución de bins en entrenamiento:\n")
+print(table(train_data$price_bin))
+```
+
+---
+
+# 6. Modelo de Regresión con Naive Bayes
+
+La estrategia de "regresión" con Naive Bayes consiste en:
+
+1. Discretizar la variable continua `price_num` en 15 bins de igual frecuencia.
+2. Entrenar un clasificador Naive Bayes para predecir el bin de precio.
+3. Convertir la predicción de bin a valor numérico usando el punto medio del bin.
+4. Calcular las métricas de regresión (RMSE, MAE, R²) comparables con los demás algoritmos.
+
+## 6.1 Entrenamiento del modelo base
+
+```{r nb_reg_base}
+# Predictores: todo excepto precio numérico, bin, y categoría
+vars_pred <- setdiff(names(train_data),
+                     c("price_num", "price_bin", "categoria_precio"))
+
+formula_reg <- as.formula(
+  paste("price_bin ~", paste(vars_pred, collapse = " + "))
+)
+
+# Modelo Naive Bayes base (Gaussiano, sin Laplace)
+nb_reg_base <- naiveBayes(formula_reg,
+                           data    = train_data,
+                           laplace = 0)
+
+cat("Modelo NB Regresión base entrenado.\n")
+cat("Número de predictores:", length(vars_pred), "\n")
+```
+
+## 6.2 Predicción y conversión a numérico
+
+```{r nb_reg_pred}
+# Predecir el bin en el conjunto de prueba
+pred_bin_reg <- predict(nb_reg_base, newdata = test_data)
+
+# Convertir bin predicho → valor numérico (punto medio)
+pred_num_reg <- bin_midpoints[as.integer(as.character(pred_bin_reg))]
+
+# Métricas de regresión
+rmse_nb_reg <- rmse(test_data$price_num, pred_num_reg)
+mae_nb_reg  <- mae(test_data$price_num,  pred_num_reg)
+r2_nb_reg   <- cor(test_data$price_num,  pred_num_reg)^2
+
+cat("=== Naive Bayes – Regresión (base) ===\n")
+cat("RMSE: $", round(rmse_nb_reg, 2), "\n")
+cat("MAE:  $", round(mae_nb_reg,  2), "\n")
+cat("R²:    ", round(r2_nb_reg,   4), "\n")
+```
+
+## 6.3 Visualización: predicho vs real
+
+```{r nb_reg_plot}
+df_pred_reg <- data.frame(
+  Real     = test_data$price_num,
+  Predicho = pred_num_reg
+)
+
+ggplot(df_pred_reg, aes(x = Real, y = Predicho)) +
+  geom_point(alpha = 0.3, color = "steelblue", size = 1) +
+  geom_abline(slope = 1, intercept = 0, color = "red",
+              linewidth = 1.2, linetype = "dashed") +
+  labs(title    = "Figura 1. Precio predicho vs precio real – Naive Bayes Regresión",
+       subtitle = paste0("RMSE = $", round(rmse_nb_reg, 2),
+                         "  |  R² = ", round(r2_nb_reg, 3)),
+       x = "Precio real (USD)", y = "Precio predicho (USD)") +
+  theme_minimal(base_size = 13)
+```
+
+**[ANÁLISIS 1]** En la Figura 1 los puntos no siguen de forma continua la diagonal de acierto perfecto, sino que se agrupan en **bandas horizontales**: el modelo solo puede predecir tantos valores distintos como **bins** de precio (15 niveles, punto medio de cada intervalo). Por eso el gráfico muestra un patrón **“escalonado”**: no es un fallo del gráfico, sino consecuencia directa de tratar la regresión como clasificación de bins y luego mapear cada bin a un único número (el punto medio).
+
+Un R² de `r round(r2_nb_reg, 3)` indica que la correlación entre precio real y predicho es **muy baja**: apenas alrededor del `r round(r2_nb_reg * 100, 1)`% de la variabilidad del precio en prueba queda alineada con las predicciones (frente a un modelo que explicara bien el precio). En conjunto con un RMSE de `r paste0("$", round(rmse_nb_reg, 2))`, el Naive Bayes por discretización **no compite** con enfoques que modelan el precio como variable continua; sirve sobre todo como **línea base** y para cumplir el ejercicio de “NB para precio”, pero no como mejor herramienta de estimación frente a regresión lineal, árbol o bosque.
+
+---
+
+# 7. Análisis de Resultados del Modelo de Regresión NB
+
+## 7.1 Distribución de errores de regresión
+
+```{r nb_reg_errores}
+errores_reg <- test_data$price_num - pred_num_reg
+
+df_err <- data.frame(
+  Error     = errores_reg,
+  AbsError  = abs(errores_reg),
+  Predicho  = pred_num_reg
+)
+
+# Histograma de errores
+p1 <- ggplot(df_err, aes(x = Error)) +
+  geom_histogram(bins = 50, fill = "steelblue", color = "white", alpha = 0.85) +
+  geom_vline(xintercept = 0, color = "red", linewidth = 1.2, linetype = "dashed") +
+  labs(title    = "Distribución de errores – NB Regresión",
+       subtitle = paste0("Media del error: $", round(mean(errores_reg), 2)),
+       x = "Error ($)", y = "Frecuencia") +
+  theme_minimal(base_size = 12)
+
+# Error absoluto vs precio predicho
+p2 <- ggplot(df_err, aes(x = Predicho, y = AbsError)) +
+  geom_point(alpha = 0.3, color = "coral", size = 1) +
+  geom_smooth(method = "loess", color = "darkred", se = FALSE) +
+  labs(title    = "Error absoluto vs Precio Predicho",
+       subtitle = "¿Crece el error con el precio?",
+       x = "Precio predicho ($)", y = "Error absoluto ($)") +
+  theme_minimal(base_size = 12)
+
+gridExtra::grid.arrange(p1, p2, ncol = 2)
+
+cat("Estadísticos de error – NB Regresión:\n")
+cat("Media del error:               $", round(mean(errores_reg), 2), "\n")
+cat("Mediana del error:             $", round(median(errores_reg), 2), "\n")
+cat("Desv. estándar del error:      $", round(sd(errores_reg), 2), "\n")
+cat("Percentil 10 error absoluto:   $", round(quantile(df_err$AbsError, 0.10), 2), "\n")
+cat("Percentil 50 error absoluto:   $", round(quantile(df_err$AbsError, 0.50), 2), "\n")
+cat("Percentil 90 error absoluto:   $", round(quantile(df_err$AbsError, 0.90), 2), "\n")
+```
+
+**[ANÁLISIS 2]** El histograma de errores **no es simétrico** alrededor de cero: la **media del error** es de aproximadamente `r paste0("$", round(mean(errores_reg), 2))` (sesgo **negativo**: en promedio el modelo **sobreestima** el precio respecto al real en este conjunto), mientras que la **mediana** es cercana a cero (`r paste0("$", round(median(errores_reg), 2))`), lo que indica **colas pesadas** y valores extremos que tiran de la media. La desviación estándar del error es muy alta (`r paste0("$", round(sd(errores_reg), 2))`), coherente con un RMSE elevado.
+
+El gráfico de error absoluto frente al precio predicho sugiere que los mayores errores absolutos aparecen sobre todo cuando el precio predicho es **alto**: al predecir bins asociados a tarifas elevadas, un fallo de clase se traduce en diferencias grandes en dólares. La **discretización** añade error sistemático porque **todos** los precios reales dentro de un mismo bin se resumen en un único representante (el punto medio); si el precio real cae cerca de los bordes del intervalo, el error puede ser grande aunque el “bin correcto” esté cerca.
+
+---
+
+# 8. Comparación de Modelos de Regresión
+
+Se reproducen aquí los modelos de las entregas anteriores con el **mismo split**
+para comparar métricas en igualdad de condiciones.
+
+## 8.1 Regresión Lineal (Lab anterior)
+
+```{r reg_lineal}
+vars_num_lin <- c("price_num", "accommodates", "bathrooms", "bedrooms", "beds",
+                  "minimum_nights", "availability_365", "number_of_reviews",
+                  "reviews_per_month", "review_scores_rating",
+                  "review_scores_cleanliness", "review_scores_location",
+                  "review_scores_value", "host_is_superhost", "instant_bookable",
+                  "host_identity_verified", "host_acceptance_rate_num",
+                  "host_listings_count")
+
+train_lin     <- train_data %>% select(all_of(intersect(vars_num_lin, names(train_data))))
+test_lin      <- test_data  %>% select(all_of(intersect(vars_num_lin, names(test_data))))
+modelo_lineal <- lm(price_num ~ ., data = train_lin)
+
+pred_lin <- predict(modelo_lineal, test_lin)
+rmse_lin <- rmse(test_lin$price_num, pred_lin)
+mae_lin  <- mae(test_lin$price_num,  pred_lin)
+r2_lin   <- cor(test_lin$price_num,  pred_lin)^2
+
+cat("=== Regresión Lineal ===\n")
+cat("RMSE: $", round(rmse_lin, 2), "\n")
+cat("MAE:  $", round(mae_lin,  2), "\n")
+cat("R²:    ", round(r2_lin,   4), "\n")
+```
+
+## 8.2 Árbol de Regresión (Lab 4)
+
+```{r arbol_reg_lab4}
+mejor_prof_reg <- 12  # profundidad del mejor árbol en Lab 4
+
+arbol_reg_mejor <- rpart(
+  price_num ~ . - categoria_precio - price_bin,
+  data    = train_data,
+  method  = "anova",
+  control = rpart.control(maxdepth = mejor_prof_reg, cp = 0.0001)
+)
+
+pred_arbol <- predict(arbol_reg_mejor, test_data)
+rmse_arbol <- rmse(test_data$price_num, pred_arbol)
+mae_arbol  <- mae(test_data$price_num,  pred_arbol)
+r2_arbol   <- cor(test_data$price_num,  pred_arbol)^2
+
+cat("=== Árbol de Regresión (prof =", mejor_prof_reg, ") ===\n")
+cat("RMSE: $", round(rmse_arbol, 2), "\n")
+cat("MAE:  $", round(mae_arbol,  2), "\n")
+cat("R²:    ", round(r2_arbol,   4), "\n")
+```
+
+## 8.3 Random Forest (Lab 4)
+
+```{r rf_reg_lab4, cache=TRUE}
+set.seed(42)
+
+train_rf_prep <- train_data %>%
+  select(-categoria_precio, -price_bin) %>%
+  mutate(property_type_simple = as.factor(as.character(property_type_simple)))
+
+test_rf_prep <- test_data %>%
+  select(-categoria_precio, -price_bin) %>%
+  mutate(property_type_simple = as.factor(as.character(property_type_simple)))
+
+for (col in names(train_rf_prep)) {
+  if (is.factor(train_rf_prep[[col]])) {
+    test_rf_prep[[col]] <- factor(test_rf_prep[[col]],
+                                  levels = levels(train_rf_prep[[col]]))
+  }
+}
+
+idx_rf <- sample(nrow(train_rf_prep), min(15000, nrow(train_rf_prep)))
+rf_reg <- randomForest(price_num ~ .,
+                       data       = train_rf_prep[idx_rf, ],
+                       ntree      = 200,
+                       mtry       = 5,
+                       importance = TRUE)
+
+pred_rf_reg <- predict(rf_reg, test_rf_prep)
+rmse_rf_reg <- rmse(test_rf_prep$price_num, pred_rf_reg)
+mae_rf_reg  <- mae(test_rf_prep$price_num,  pred_rf_reg)
+r2_rf_reg   <- cor(test_rf_prep$price_num,  pred_rf_reg)^2
+
+cat("=== Random Forest (200 árboles) ===\n")
+cat("RMSE: $", round(rmse_rf_reg, 2), "\n")
+cat("MAE:  $", round(mae_rf_reg,  2), "\n")
+cat("R²:    ", round(r2_rf_reg,   4), "\n")
+```
+
+## 8.4 Tabla comparativa – Regresión
+
+```{r tabla_comp_reg}
+tabla_reg <- data.frame(
+  Algoritmo = c("Regresión Lineal",
+                paste0("Árbol Regresión (prof=", mejor_prof_reg, ")"),
+                "Random Forest (200 árboles)",
+                "Naive Bayes (regresión)"),
+  RMSE = c(round(rmse_lin,    2),
+           round(rmse_arbol,  2),
+           round(rmse_rf_reg, 2),
+           round(rmse_nb_reg, 2)),
+  MAE  = c(round(mae_lin,    2),
+           round(mae_arbol,  2),
+           round(mae_rf_reg, 2),
+           round(mae_nb_reg, 2)),
+  R2   = c(round(r2_lin,    4),
+           round(r2_arbol,  4),
+           round(r2_rf_reg, 4),
+           round(r2_nb_reg, 4))
+)
+
+knitr::kable(tabla_reg,
+             caption = "Tabla 2. Comparación de los 4 algoritmos de regresión")
+
+# Gráfico comparativo
+tabla_reg_long <- tabla_reg %>%
+  pivot_longer(cols = c(RMSE, MAE), names_to = "Metrica", values_to = "Valor")
+
+ggplot(tabla_reg_long,
+       aes(x = reorder(Algoritmo, -Valor), y = Valor, fill = Algoritmo)) +
+  geom_col(show.legend = FALSE, width = 0.65) +
+  facet_wrap(~ Metrica, scales = "free_y") +
+  geom_text(aes(label = round(Valor, 1)), vjust = -0.4, size = 3.5) +
+  coord_flip() +
+  scale_fill_manual(values = c("#3498db", "#e67e22", "#2ecc71", "#9b59b6")) +
+  labs(title   = "Figura 2. Comparación RMSE y MAE – 4 Algoritmos de Regresión",
+       caption = "Valores menores indican mejor desempeño",
+       x = NULL, y = "Error (USD)") +
+  theme_minimal(base_size = 12)
+```
+
+**[ANÁLISIS 3]** Según la Tabla 2 y la Figura 2, el **menor RMSE y MAE** lo obtiene **Random Forest** (RMSE `r paste0("$", round(rmse_rf_reg, 2))`, MAE `r paste0("$", round(mae_rf_reg, 2))`, R² `r round(r2_rf_reg, 4)`), seguido de cerca por el **árbol de regresión** (RMSE `r paste0("$", round(rmse_arbol, 2))`). La **regresión lineal** queda en un término medio (RMSE `r paste0("$", round(rmse_lin, 2))`), y el **Naive Bayes por bins** muestra el peor desempeño (RMSE `r paste0("$", round(rmse_nb_reg, 2))`, R² `r round(r2_nb_reg, 4)`).
+
+Naive Bayes se comporta distinto a Random Forest porque aquí **no modela el precio continuo**: predice una etiqueta de bin y luego la convierte en un valor fijo por intervalo. Eso **limita la resolución** de las predicciones y no captura interacciones complejas como el bosque de árboles. Random Forest combina muchos árboles sobre subsamples y variables, y puede aproximar relaciones no lineales y heterogéneas entre ciudad, tipo de propiedad y reseñas.
+
+La discretización introduce **error de cuantización** (todo el bin se representa por un solo número) y, junto con el supuesto de independencia condicional del NB, explica el RMSE alto frente a métodos que predicen en \(\mathbb{R}\).
+
+**Mejor modelo de regresión hasta el momento:** **Random Forest**, por menor error en prueba y mayor R² bajo el mismo split train/test, alineado con la consigna de comparar en igualdad de condiciones.
+
+---
+
+# 9. Modelo de Clasificación con Naive Bayes
+
+## 9.1 Entrenamiento del modelo base (clasificación)
+
+```{r nb_cls_base}
+vars_pred_cls <- setdiff(names(train_data),
+                         c("price_num", "price_bin", "categoria_precio"))
+
+formula_cls <- as.formula(
+  paste("categoria_precio ~", paste(vars_pred_cls, collapse = " + "))
+)
+
+nb_cls_base <- naiveBayes(formula_cls,
+                           data    = train_data,
+                           laplace = 0)
+
+cat("Modelo NB Clasificación base entrenado.\n")
+```
+
+## 9.2 Predicción en conjunto de prueba
+
+```{r nb_cls_pred}
+pred_cls_base <- predict(nb_cls_base, newdata = test_data)
+pred_cls_prob <- predict(nb_cls_base, newdata = test_data, type = "raw")
+
+# Accuracy básico
+acc_cls_base <- mean(pred_cls_base == test_data$categoria_precio)
+cat("Accuracy en prueba (modelo base):", round(acc_cls_base * 100, 2), "%\n")
+
+# Ver primeras probabilidades
+cat("\nPrimeras 6 filas de probabilidades por clase:\n")
+head(round(pred_cls_prob, 3))
+```
+
+## 9.3 Distribución de predicciones
+
+```{r nb_cls_dist}
+df_preds <- data.frame(
+  Real      = test_data$categoria_precio,
+  Predicho  = pred_cls_base
+)
+
+ggplot(df_preds, aes(x = Real, fill = Predicho)) +
+  geom_bar(position = "fill", color = "white") +
+  scale_fill_manual(values = c("Economica"  = "#2ecc71",
+                               "Intermedia" = "#f39c12",
+                               "Cara"       = "#e74c3c")) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(title   = "Figura 3. Distribución de predicciones por clase real",
+       subtitle = "¿El modelo predice correctamente la categoría?",
+       x = "Categoría real", y = "Proporción", fill = "Predicho") +
+  theme_minimal(base_size = 13)
+```
+
+---
+
+# 10. Análisis de Eficiencia – Matriz de Confusión
+
+## 10.1 Matriz de confusión – Modelo base
+
+```{r cm_base}
+cm_base <- confusionMatrix(pred_cls_base, test_data$categoria_precio)
+print(cm_base)
+```
+
+## 10.2 Visualización de la matriz de confusión
+
+```{r cm_base_plot}
+cm_df <- as.data.frame(cm_base$table)
+colnames(cm_df) <- c("Predicho", "Real", "Frecuencia")
+
+ggplot(cm_df, aes(x = Real, y = Predicho, fill = Frecuencia)) +
+  geom_tile(color = "white", linewidth = 0.8) +
+  geom_text(aes(label = Frecuencia), fontface = "bold", size = 5) +
+  scale_fill_gradient(low = "#f0f3ff", high = "#2c3e8c") +
+  labs(title   = "Figura 4. Matriz de Confusión – Naive Bayes Clasificación (base)",
+       x = "Clase Real", y = "Clase Predicha", fill = "N") +
+  theme_minimal(base_size = 13)
+```
+
+## 10.3 Métricas por clase
+
+```{r metricas_clase_base}
+metricas_clase <- data.frame(
+  Clase      = rownames(cm_base$byClass),
+  Precision  = round(cm_base$byClass[, "Precision"],  3),
+  Recall     = round(cm_base$byClass[, "Recall"],     3),
+  F1         = round(cm_base$byClass[, "F1"],         3),
+  Specificity = round(cm_base$byClass[, "Specificity"], 3)
+)
+rownames(metricas_clase) <- NULL
+
+knitr::kable(metricas_clase,
+             caption = "Tabla 3. Métricas por clase – Modelo NB Clasificación base")
+```
+
+**[ANÁLISIS 4]** En la Figura 4, la **masa fuera de la diagonal** no se reparte por igual entre las tres clases: la categoría **Intermedia** concentra gran parte del error (muchas propiedades reales intermedias se predicen como Económicas o Caras). Eso se refleja en la Tabla 3: el **recall** de la clase intermedia es claramente más bajo que el de Económica o Cara (`r round(metricas_clase$Recall[metricas_clase$Clase == "Class: Intermedia"], 3)` frente a `r round(metricas_clase$Recall[metricas_clase$Clase == "Class: Economica"], 3)` y `r round(metricas_clase$Recall[metricas_clase$Clase == "Class: Cara"], 3)`). La clase **intermedia es la frontera** entre baratas y caras: muchos listados comparten señales parecidas (ubicación, tipo de propiedad, reseñas), y el NB asume independencia condicional, lo que dificulta capturar la “zona gris” entre percentiles.
+
+Donde el modelo **más acierta** suele ser en **Económica** y **Cara**, con mayor masa en la diagonal de esas filas/columnas: los extremos del precio suelen ir asociados a rangos de variables más separados. Aun así, siguen existiendo confusiones costosas (por ejemplo, Cara predicha como Económica o al revés).
+
+Para **SmartStay**, un error **no es simétrico en negocio**: catalogar una propiedad **cara como económica** puede implicar **subvalorar** el potencial de ingresos o recomendar precios demasiado bajos al anfitrión (pérdida de margen y reputación). Catalogar una **económica como cara** puede **sobreestimar** expectativas y frustrar la estrategia de posicionamiento. En la práctica, el error que suele priorizarse mitigar es el que **más afecta ingresos o confianza del cliente**; con la matriz actual conviene revisar sobre todo las confusiones **Cara ↔ Económica** y el **débil desempeño en Intermedia**, donde el asesoramiento humano puede complementar al modelo.
+
+---
+
+# 11. ¿Está el Modelo Sobreajustado?
+
+```{r sobreajuste}
+# Evaluar en entrenamiento para comparar con prueba
+pred_train_cls <- predict(nb_cls_base, newdata = train_data)
+acc_train      <- mean(pred_train_cls == train_data$categoria_precio)
+acc_test       <- cm_base$overall["Accuracy"]
+
+cat("=== Análisis de Sobreajuste ===\n")
+cat("Accuracy en ENTRENAMIENTO:", round(acc_train * 100, 2), "%\n")
+cat("Accuracy en PRUEBA:       ", round(acc_test  * 100, 2), "%\n")
+cat("Diferencia (train - test):", round((acc_train - acc_test) * 100, 2), "pp\n\n")
+
+if (abs(acc_train - acc_test) < 0.03) {
+  cat("La diferencia es < 3pp → el modelo NO presenta sobreajuste significativo.\n")
+} else if (acc_train > acc_test) {
+  cat("La diferencia es > 3pp → posible sobreajuste (overfitting).\n")
+} else {
+  cat("El modelo mejora en prueba → comportamiento inusual, revisar distribuciones.\n")
+}
+```
+
+**[ANÁLISIS 5]** El accuracy en entrenamiento (`r round(acc_train * 100, 2)`%) y en prueba (`r round(as.numeric(acc_test) * 100, 2)`%) casi **coinciden** (diferencia de unos `r round((acc_train - as.numeric(acc_test)) * 100, 2)` puntos porcentuales). Eso **no sugiere sobreajuste** al estilo de un árbol muy profundo que memoriza el train: no hay un salto grande entre train y test.
+
+Naive Bayes tiende a ser **menos propenso al sobreajuste** que los árboles porque **no crea particiones recursivas** que puedan aislar grupos pequeños de filas; en cambio estima **probabilidades por clase** (frecuencias y verosimilitudes) con relativamente **pocos parámetros** por predictor. El **supuesto de independencia condicional** actúa como una **regularización fuerte**: impide que el modelo aproveche todas las interacciones complejas entre variables, lo que limita el ajuste fino al ruido de entrenamiento (a costa de sesgo si el supuesto es falso).
+
+---
+
+# 12. Modelo con Validación Cruzada
+
+## 12.1 Cross-validation 10-fold manual con e1071
+
+Se implementa la validación cruzada de 10 pliegues directamente con `e1071::naiveBayes`,
+sin depender de paquetes adicionales.
+
+```{r nb_cv, cache=TRUE}
+set.seed(42)
+k         <- 10
+folds     <- createFolds(train_data$categoria_precio, k = k, list = TRUE)
+acc_folds <- numeric(k)
+
+for (i in seq_len(k)) {
+  idx_val    <- folds[[i]]
+  fold_train <- train_data[-idx_val, ]
+  fold_val   <- train_data[ idx_val, ]
+
+  modelo_fold <- naiveBayes(formula_cls, data = fold_train, laplace = 0)
+  pred_fold   <- predict(modelo_fold, newdata = fold_val)
+  acc_folds[i] <- mean(pred_fold == fold_val$categoria_precio)
+}
+
+acc_cv_mean <- mean(acc_folds)
+acc_cv_sd   <- sd(acc_folds)
+
+cat("=== Validación Cruzada 10-fold – Naive Bayes ===\n")
+cat("Accuracy por pliegue:\n")
+print(round(acc_folds * 100, 2))
+cat("\nAccuracy promedio CV:", round(acc_cv_mean * 100, 2), "%\n")
+cat("Desv. estándar CV:  ", round(acc_cv_sd   * 100, 2), "pp\n")
+
+# Gráfico de accuracy por pliegue
+df_folds <- data.frame(Pliegue = 1:k, Accuracy = acc_folds * 100)
+ggplot(df_folds, aes(x = Pliegue, y = Accuracy)) +
+  geom_col(fill = "steelblue", width = 0.7) +
+  geom_hline(yintercept = acc_cv_mean * 100, color = "red",
+             linewidth = 1.2, linetype = "dashed") +
+  annotate("text", x = 9, y = acc_cv_mean * 100 + 0.5,
+           label = paste0("Media = ", round(acc_cv_mean * 100, 1), "%"),
+           color = "red", fontface = "bold") +
+  scale_x_continuous(breaks = 1:k) +
+  labs(title   = "Figura 4b. Accuracy por pliegue – CV 10-fold NB",
+       x = "Pliegue", y = "Accuracy (%)") +
+  theme_minimal(base_size = 13)
+```
+
+## 12.2 Modelo final entrenado en todo el training set y evaluado en prueba
+
+```{r nb_cv_pred}
+# El modelo de CV se entrena con todos los datos de entrenamiento
+# y se evalúa en el conjunto de prueba separado
+nb_cv_final <- naiveBayes(formula_cls, data = train_data, laplace = 0)
+pred_cv     <- predict(nb_cv_final, newdata = test_data)
+cm_cv       <- confusionMatrix(pred_cv, test_data$categoria_precio)
+
+cat("=== Naive Bayes (evaluado en prueba) ===\n")
+cat("Accuracy en prueba:", round(cm_cv$overall["Accuracy"] * 100, 2), "%\n")
+cat("Kappa:             ", round(cm_cv$overall["Kappa"], 4), "\n")
+print(cm_cv$table)
+```
+
+## 12.3 Comparación base vs CV
+
+```{r comp_base_cv}
+comp_cv <- data.frame(
+  Modelo    = c("NB Base (sin CV)", "NB con CV 10-fold"),
+  Accuracy_prueba = c(round(acc_cls_base * 100, 2),
+                      round(cm_cv$overall["Accuracy"] * 100, 2)),
+  Accuracy_CV_promedio = c(NA, round(acc_cv_mean * 100, 2)),
+  Kappa     = c(round(cm_base$overall["Kappa"], 4),
+                round(cm_cv$overall["Kappa"],   4))
+)
+
+knitr::kable(comp_cv,
+             caption = "Tabla 4. Comparación: NB base vs NB con validación cruzada")
+```
+
+**[ANÁLISIS 6]** En **prueba**, el accuracy del modelo entrenado con el mismo procedimiento que el CV (`r round(cm_cv$overall["Accuracy"] * 100, 2)`%) es **idéntico** al del modelo base (`r round(acc_cls_base * 100, 2)`%): reentrenar NB con `laplace = 0` sobre **todo** el `train_data` y evaluar en el mismo `test_data` reproduce el mismo comportamiento que el modelo base ya evaluado. La **media de accuracy en los 10 pliegues** (`r round(acc_cv_mean * 100, 2)`%) es una **estimación del rendimiento en datos no vistos** dentro del train; no es “mejor” o “peor” que el accuracy de prueba, sino otra cantidad (promedio sobre validaciones internas).
+
+La **validación cruzada** reduce la dependencia de un solo split y da idea de **variabilidad** entre pliegues (desvío típico `r round(acc_cv_sd * 100, 2)` puntos porcentuales). Para **producción**, lo razonable es desplegar el modelo entrenado sobre **todo** el conjunto de entrenamiento disponible (más datos → estimaciones de \(P(x_i\mid C_k)\) más estables), siempre que el **mismo pipeline** de preprocesamiento se aplique online. El CV aquí sirve para **calibrar expectativas** y detectar inestabilidad, no para sustituir un modelo base distinto cuando ambos coinciden en test.
+
+---
+
+# 13. Tuneo de Hiperparámetros
+
+## 13.1 Tuneo del parámetro Laplace (regresión)
+
+```{r tuneo_laplace_reg}
+laplace_vals <- c(0, 0.1, 0.5, 1, 2, 5)
+resultados_laplace_reg <- data.frame()
+
+for (lp in laplace_vals) {
+  modelo_lp <- naiveBayes(formula_reg, data = train_data, laplace = lp)
+  pred_lp   <- predict(modelo_lp, newdata = test_data)
+  num_lp    <- bin_midpoints[as.integer(as.character(pred_lp))]
+
+  resultados_laplace_reg <- rbind(resultados_laplace_reg, data.frame(
+    Laplace = lp,
+    RMSE    = round(rmse(test_data$price_num, num_lp), 2),
+    MAE     = round(mae(test_data$price_num,  num_lp), 2),
+    R2      = round(cor(test_data$price_num,  num_lp)^2, 4)
+  ))
+}
+
+knitr::kable(resultados_laplace_reg,
+             caption = "Tabla 5. Tuneo de Laplace – NB Regresión")
+
+mejor_laplace_reg <- resultados_laplace_reg$Laplace[which.min(resultados_laplace_reg$RMSE)]
+cat("Mejor Laplace para regresión:", mejor_laplace_reg, "\n")
+```
+
+## 13.2 Tuneo del parámetro Laplace (clasificación)
+
+```{r tuneo_laplace_cls}
+resultados_laplace_cls <- data.frame()
+
+for (lp in laplace_vals) {
+  modelo_lp  <- naiveBayes(formula_cls, data = train_data, laplace = lp)
+  pred_lp    <- predict(modelo_lp, newdata = test_data)
+  acc_lp     <- mean(pred_lp == test_data$categoria_precio)
+  kappa_lp   <- confusionMatrix(pred_lp, test_data$categoria_precio)$overall["Kappa"]
+
+  resultados_laplace_cls <- rbind(resultados_laplace_cls, data.frame(
+    Laplace  = lp,
+    Accuracy = round(acc_lp * 100, 2),
+    Kappa    = round(kappa_lp, 4)
+  ))
+}
+
+knitr::kable(resultados_laplace_cls,
+             caption = "Tabla 6. Tuneo de Laplace – NB Clasificación")
+
+mejor_laplace_cls <- resultados_laplace_cls$Laplace[which.max(resultados_laplace_cls$Accuracy)]
+cat("Mejor Laplace para clasificación:", mejor_laplace_cls, "\n")
+```
+
+## 13.3 Tuneo del kernel (usekernel) – Clasificación
+
+```{r tuneo_kernel}
+resultados_kernel <- data.frame()
+
+for (uk in c(FALSE, TRUE)) {
+  for (lp in c(0, 0.5, 1)) {
+    modelo_k <- naiveBayes(formula_cls,
+                           data      = train_data,
+                           laplace   = lp,
+                           usekernel = uk)
+    pred_k   <- predict(modelo_k, newdata = test_data)
+    acc_k    <- mean(pred_k == test_data$categoria_precio)
+    kappa_k  <- confusionMatrix(pred_k, test_data$categoria_precio)$overall["Kappa"]
+
+    resultados_kernel <- rbind(resultados_kernel, data.frame(
+      UseKernel = uk,
+      Laplace   = lp,
+      Accuracy  = round(acc_k * 100, 2),
+      Kappa     = round(kappa_k, 4)
+    ))
+  }
+}
+
+knitr::kable(resultados_kernel,
+             caption = "Tabla 7. Tuneo de usekernel + Laplace – NB Clasificación")
+
+# Mejor combinación
+mejor_idx <- which.max(resultados_kernel$Accuracy)
+cat("\nMejor combinación de hiperparámetros:\n")
+print(resultados_kernel[mejor_idx, ])
+```
+
+## 13.4 Modelo final tuneado
+
+```{r nb_mejor}
+# Modelo de regresión tuneado
+nb_reg_tuned <- naiveBayes(formula_reg,
+                            data    = train_data,
+                            laplace = mejor_laplace_reg)
+
+pred_bin_tuned <- predict(nb_reg_tuned, newdata = test_data)
+pred_num_tuned <- bin_midpoints[as.integer(as.character(pred_bin_tuned))]
+
+rmse_nb_tuned <- rmse(test_data$price_num, pred_num_tuned)
+mae_nb_tuned  <- mae(test_data$price_num,  pred_num_tuned)
+r2_nb_tuned   <- cor(test_data$price_num,  pred_num_tuned)^2
+
+# Modelo de clasificación tuneado
+mejor_kernel <- resultados_kernel$UseKernel[mejor_idx]
+mejor_lp_cls <- resultados_kernel$Laplace[mejor_idx]
+
+nb_cls_tuned <- naiveBayes(formula_cls,
+                            data      = train_data,
+                            laplace   = mejor_lp_cls,
+                            usekernel = mejor_kernel)
+
+pred_cls_tuned <- predict(nb_cls_tuned, newdata = test_data)
+cm_tuned       <- confusionMatrix(pred_cls_tuned, test_data$categoria_precio)
+
+cat("=== Modelo NB Regresión TUNEADO ===\n")
+cat("Laplace:", mejor_laplace_reg, "\n")
+cat("RMSE: $", round(rmse_nb_tuned, 2), "\n")
+cat("MAE:  $", round(mae_nb_tuned,  2), "\n")
+cat("R²:    ", round(r2_nb_tuned,   4), "\n\n")
+
+cat("=== Modelo NB Clasificación TUNEADO ===\n")
+cat("UseKernel:", mejor_kernel, " | Laplace:", mejor_lp_cls, "\n")
+cat("Accuracy:", round(cm_tuned$overall["Accuracy"] * 100, 2), "%\n")
+cat("Kappa:   ", round(cm_tuned$overall["Kappa"], 4), "\n")
+```
+
+## 13.5 Comparación base vs tuneado – Regresión
+
+```{r comp_tuneo_reg}
+tabla_tuneo_reg <- data.frame(
+  Modelo   = c("NB Regresión base", "NB Regresión tuneado"),
+  Laplace  = c(0, mejor_laplace_reg),
+  RMSE     = c(round(rmse_nb_reg,   2), round(rmse_nb_tuned, 2)),
+  MAE      = c(round(mae_nb_reg,    2), round(mae_nb_tuned,  2)),
+  R2       = c(round(r2_nb_reg,     4), round(r2_nb_tuned,   4))
+)
+knitr::kable(tabla_tuneo_reg,
+             caption = "Tabla 8. Comparación base vs tuneado – Regresión NB")
+```
+
+## 13.6 Comparación base vs tuneado – Clasificación
+
+```{r comp_tuneo_cls}
+tabla_tuneo_cls <- data.frame(
+  Modelo    = c("NB Clasificación base", "NB con CV", "NB Clasificación tuneado"),
+  Laplace   = c(0, NA, mejor_lp_cls),
+  UseKernel = c(FALSE, NA, mejor_kernel),
+  Accuracy  = c(round(acc_cls_base * 100, 2),
+                round(cm_cv$overall["Accuracy"] * 100, 2),
+                round(cm_tuned$overall["Accuracy"] * 100, 2)),
+  Kappa     = c(round(cm_base$overall["Kappa"],  4),
+                round(cm_cv$overall["Kappa"],    4),
+                round(cm_tuned$overall["Kappa"], 4))
+)
+knitr::kable(tabla_tuneo_cls,
+             caption = "Tabla 9. Comparación de variantes NB – Clasificación")
+```
+
+**[ANÁLISIS 7]** Según las Tablas 5–9, el **mejor Laplace para regresión** es `r mejor_laplace_reg` (menor RMSE en la rejilla). En esta ejecución, el RMSE del NB regresión **tuneado** (`r paste0("$", round(rmse_nb_tuned, 2))`) **no mejora** respecto al base (`r paste0("$", round(rmse_nb_reg, 2))`): la diferencia es `r paste0("$", round(abs(rmse_nb_reg - rmse_nb_tuned), 2))` (es decir, el óptimo cae en el **mismo punto** que ya usaba el modelo base con Laplace 0). Eso indica que, para estos datos y bins, **añadir suavizado Laplace** no corrige un problema de ceros en conteos de forma que baje el error al mapear bins a precios.
+
+En **clasificación**, el barrido de Laplace (Tabla 6) y de `usekernel` + Laplace (Tabla 7) selecciona la combinación que maximiza accuracy en prueba; en la práctica, el **accuracy del modelo tuneado** (`r round(cm_tuned$overall["Accuracy"] * 100, 2)`%) coincide con el del **base** (`r round(acc_cls_base * 100, 2)`%), y el Kappa también queda alineado (`r round(cm_tuned$overall["Kappa"], 4)` vs `r round(cm_base$overall["Kappa"], 4)`). Es decir, el tuneo **no aporta una ganancia visible** frente a la configuración por defecto ya competitiva en este split.
+
+El **suavizado de Laplace** sigue siendo relevante en otros escenarios: si algún valor de un predictor **nunca** aparece con una clase en entrenamiento, la verosimilitud estimada puede ser **cero** y **anular** toda la posterior; sumar un pseudo-conteo evita probabilidades nulas y estabiliza predicciones con datos escasos o categorías raras.
+
+---
+
+# 14. Comparación Final – Clasificación: NB vs Árbol vs Random Forest
+
+## 14.1 Reproducir árbol de clasificación y RF (Lab 4)
+
+```{r cls_arbol_rf, cache=TRUE}
+# ── Árbol de clasificación (mejor profundidad del Lab 4)
+mejor_prof_cls <- 8
+
+arbol_cls <- rpart(
+  categoria_precio ~ . - price_num - price_bin,
+  data    = train_data,
+  method  = "class",
+  control = rpart.control(maxdepth = mejor_prof_cls, cp = 0.0001)
+)
+
+pred_arbol_cls <- predict(arbol_cls, test_data, type = "class")
+cm_arbol_cls   <- confusionMatrix(pred_arbol_cls, test_data$categoria_precio)
+
+cat("=== Árbol de Clasificación (prof=", mejor_prof_cls, ") ===\n")
+cat("Accuracy:", round(cm_arbol_cls$overall["Accuracy"] * 100, 2), "%\n")
+cat("Kappa:   ", round(cm_arbol_cls$overall["Kappa"], 4), "\n\n")
+
+# ── Random Forest clasificación
+set.seed(42)
+train_rf_cls <- train_data %>%
+  select(-price_num, -price_bin) %>%
+  mutate(property_type_simple = as.factor(as.character(property_type_simple)))
+
+test_rf_cls <- test_data %>%
+  select(-price_num, -price_bin) %>%
+  mutate(property_type_simple = as.factor(as.character(property_type_simple)))
+
+for (col in names(train_rf_cls)) {
+  if (is.factor(train_rf_cls[[col]])) {
+    test_rf_cls[[col]] <- factor(test_rf_cls[[col]],
+                                 levels = levels(train_rf_cls[[col]]))
+  }
+}
+
+idx_rf_cls <- sample(nrow(train_rf_cls), min(15000, nrow(train_rf_cls)))
+rf_cls <- randomForest(
+  categoria_precio ~ .,
+  data       = train_rf_cls[idx_rf_cls, ],
+  ntree      = 200,
+  mtry       = 4,
+  importance = TRUE
+)
+
+pred_rf_cls <- predict(rf_cls, test_rf_cls)
+cm_rf_cls   <- confusionMatrix(pred_rf_cls, test_rf_cls$categoria_precio)
+
+cat("=== Random Forest Clasificación (200 árboles) ===\n")
+cat("Accuracy:", round(cm_rf_cls$overall["Accuracy"] * 100, 2), "%\n")
+cat("Kappa:   ", round(cm_rf_cls$overall["Kappa"], 4), "\n")
+```
+
+## 14.2 Tabla comparativa final – Clasificación
+
+```{r tabla_comp_cls}
+tabla_cls_final <- data.frame(
+  Algoritmo = c(
+    paste0("Árbol Clasificación (prof=", mejor_prof_cls, ")"),
+    "Random Forest (200 árboles)",
+    "Naive Bayes (base)",
+    "Naive Bayes (tuneado)"
+  ),
+  Accuracy = c(
+    round(cm_arbol_cls$overall["Accuracy"] * 100, 2),
+    round(cm_rf_cls$overall["Accuracy"]    * 100, 2),
+    round(acc_cls_base * 100, 2),
+    round(cm_tuned$overall["Accuracy"]     * 100, 2)
+  ),
+  Kappa = c(
+    round(cm_arbol_cls$overall["Kappa"], 4),
+    round(cm_rf_cls$overall["Kappa"],   4),
+    round(cm_base$overall["Kappa"],     4),
+    round(cm_tuned$overall["Kappa"],    4)
+  )
+)
+
+knitr::kable(tabla_cls_final,
+             caption = "Tabla 10. Comparación de clasificadores – Accuracy y Kappa")
+```
+
+## 14.3 Gráfico comparativo
+
+```{r plot_comp_cls}
+ggplot(tabla_cls_final,
+       aes(x = reorder(Algoritmo, Accuracy), y = Accuracy, fill = Algoritmo)) +
+  geom_col(show.legend = FALSE, width = 0.65) +
+  geom_text(aes(label = paste0(Accuracy, "%")), hjust = -0.1, size = 4) +
+  coord_flip() +
+  scale_fill_manual(values = c("#3498db", "#e67e22", "#9b59b6", "#1abc9c")) +
+  scale_y_continuous(limits = c(0, 100)) +
+  labs(title   = "Figura 5. Accuracy de los clasificadores en conjunto de prueba",
+       caption = "Accuracy mayor indica mejor desempeño en clasificación",
+       x = NULL, y = "Accuracy (%)") +
+  theme_minimal(base_size = 13)
+```
+
+## 14.4 Matrices de confusión de los 3 algoritmos
+
+Las tablas numéricas reproducen las tres matrices; las **Figuras 6a y 6b** añaden mapas de calor análogos a la Figura 4 (NB).
+
+```{r cm_comparacion}
+cat("=== Árbol de Clasificación ===\n")
+print(cm_arbol_cls$table)
+
+cat("\n=== Random Forest ===\n")
+print(cm_rf_cls$table)
+
+cat("\n=== Naive Bayes (tuneado) ===\n")
+print(cm_tuned$table)
+```
+
+```{r cm_arbol_rf_plots, fig.height=5}
+cm_arbol_df <- as.data.frame(cm_arbol_cls$table)
+colnames(cm_arbol_df) <- c("Predicho", "Real", "Frecuencia")
+
+ggplot(cm_arbol_df, aes(x = Real, y = Predicho, fill = Frecuencia)) +
+  geom_tile(color = "white", linewidth = 0.8) +
+  geom_text(aes(label = Frecuencia), fontface = "bold", size = 5) +
+  scale_fill_gradient(low = "#fff5f0", high = "#cb181d") +
+  labs(title   = "Figura 6a. Matriz de confusión – Árbol de clasificación",
+       x = "Clase Real", y = "Clase Predicha", fill = "N") +
+  theme_minimal(base_size = 13)
+
+cm_rf_df <- as.data.frame(cm_rf_cls$table)
+colnames(cm_rf_df) <- c("Predicho", "Real", "Frecuencia")
+
+ggplot(cm_rf_df, aes(x = Real, y = Predicho, fill = Frecuencia)) +
+  geom_tile(color = "white", linewidth = 0.8) +
+  geom_text(aes(label = Frecuencia), fontface = "bold", size = 5) +
+  scale_fill_gradient(low = "#f0fcf4", high = "#006d2c") +
+  labs(title   = "Figura 6b. Matriz de confusión – Random Forest",
+       x = "Clase Real", y = "Clase Predicha", fill = "N") +
+  theme_minimal(base_size = 13)
+```
+
+## 14.5 Tiempo de procesamiento
+
+```{r tiempo_procesamiento}
+# Medir tiempo de predicción (no de entrenamiento, que ya fue realizado)
+t_nb    <- system.time(predict(nb_cls_tuned,  newdata = test_data))["elapsed"]
+t_arbol <- system.time(predict(arbol_cls,     newdata = test_data, type = "class"))["elapsed"]
+t_rf    <- system.time(predict(rf_cls,        newdata = test_rf_cls))["elapsed"]
+
+tabla_tiempo <- data.frame(
+  Algoritmo      = c("Naive Bayes", "Árbol Decisión", "Random Forest"),
+  Tiempo_pred_s  = c(round(t_nb, 4), round(t_arbol, 4), round(t_rf, 4))
+)
+
+knitr::kable(tabla_tiempo,
+             caption = "Tabla 11. Tiempo de predicción sobre el conjunto de prueba (segundos)")
+```
+
+**[ANÁLISIS 8]** El **mejor accuracy en prueba** lo obtiene **Random Forest** (`r round(cm_rf_cls$overall["Accuracy"] * 100, 2)`%), seguido por el **árbol** (`r round(cm_arbol_cls$overall["Accuracy"] * 100, 2)`%) y, con claridad, **Naive Bayes** (`r round(cm_tuned$overall["Accuracy"] * 100, 2)`% en la variante tuneada, igual que la base). La brecha entre RF y NB ronda **once puntos porcentuales** de accuracy: no es un detalle menor en un problema de tres clases equilibradas aproximadamente.
+
+Las diferencias **no son triviales** en términos de tasa de acierto, aunque los tres modelos comparten la misma codificación de variables. El **Kappa** (`r round(cm_rf_cls$overall["Kappa"], 4)` para RF frente a `r round(cm_base$overall["Kappa"], 4)` para NB) corrige el acuerdo por el que se esperaría **por azar**; valores moderados indican que buena parte del accuracy absoluto podría explicarse por la prevalencia de clases, por lo que conviene mirar **Kappa y métricas por clase** además del porcentaje global.
+
+En **tiempo de predicción** sobre el conjunto de prueba (Tabla 11), el **árbol** es el más rápido (`r round(t_arbol, 2)` s), **Random Forest** queda en un término intermedio (`r round(t_rf, 2)` s) y **Naive Bayes** es el más lento en este entorno (`r round(t_nb, 2)` s), en parte por el coste de evaluar densidades/kernel en predicción. Para **SmartStay**, NB puede seguir siendo **atractivo** cuando se prioriza un modelo **ligero en memoria**, **entrenamiento muy rápido**, o **explicación vía tablas de probabilidades** por clase, o cuando hay **pocos datos** y un bosque grande podría ser costoso de mantener. En cambio, si el objetivo es **maximizar acierto** en categoría de precio con el dataset actual, **RF** domina claramente.
+
+---
+
+# 15. Resumen Ejecutivo
+
+```{r resumen_ejecutivo}
+# ── Mejor modelo de regresión
+rmse_todos  <- c(rmse_lin, rmse_arbol, rmse_rf_reg, rmse_nb_tuned)
+nombres_reg <- c("Regresión Lineal", "Árbol Regresión", "Random Forest", "Naive Bayes")
+mejor_reg   <- nombres_reg[which.min(rmse_todos)]
+
+# ── Mejor modelo de clasificación
+acc_todos  <- tabla_cls_final$Accuracy
+mejor_cls  <- as.character(tabla_cls_final$Algoritmo[which.max(acc_todos)])
+
+cat("╔══════════════════════════════════════════════════════╗\n")
+cat("║           RESUMEN EJECUTIVO – LAB 5                 ║\n")
+cat("╠══════════════════════════════════════════════════════╣\n")
+cat("║ REGRESIÓN – Mejor algoritmo:", mejor_reg, "\n")
+cat("║   RMSE: $", round(min(rmse_todos), 2), "\n")
+cat("╠══════════════════════════════════════════════════════╣\n")
+cat("║ CLASIFICACIÓN – Mejor algoritmo:", mejor_cls, "\n")
+cat("║   Accuracy:", round(max(acc_todos), 2), "%\n")
+cat("╚══════════════════════════════════════════════════════╝\n")
+
+# Tabla final completa
+tabla_final_reg <- data.frame(
+  Algoritmo = nombres_reg,
+  RMSE      = round(rmse_todos, 2),
+  MAE       = c(round(mae_lin, 2), round(mae_arbol, 2),
+                round(mae_rf_reg, 2), round(mae_nb_tuned, 2)),
+  R2        = c(round(r2_lin, 4), round(r2_arbol, 4),
+                round(r2_rf_reg, 4), round(r2_nb_tuned, 4))
+)
+
+knitr::kable(tabla_final_reg,
+             caption = "Tabla 12. Resumen final – Modelos de Regresión")
+
+knitr::kable(tabla_cls_final,
+             caption = "Tabla 13. Resumen final – Modelos de Clasificación")
+```
+
+**[ANÁLISIS FINAL]** Para **estimar el precio en dólares** (regresión), la evidencia de las Tablas 2 y 12 apunta a **Random Forest** como mejor compromiso de **RMSE, MAE y R²** frente a la línea base de NB por bins. NB cumple el rol pedagógico y de **referencia rápida**, pero la **discretización** y el supuesto de independencia limitan la precisión frente a métodos que predicen en continuo.
+
+Para **clasificar** en Económica / Intermedia / Cara, se recomienda **Random Forest** por **mayor accuracy y Kappa** en prueba. El **árbol único** ofrece un equilibrio interpretable y mejor que NB; **Naive Bayes** queda como modelo **baseline** y como posible **componente** en un ensemble o en entornos donde se valore **simplicidad probabilística** o **entrenamiento barato**.
+
+**Naive Bayes aporta valor** al portafolio de SmartStay: es **fácil de reentrenar**, da **probabilidades por clase** (útiles para umbrales de decisión o alertas) y es **menos sensible al sobreajuste** que árboles muy flexibles. No obstante, con los resultados actuales, una **implementación en producción** orientada a **máxima calidad predictiva** debería priorizar **RF** para ambas tareas, reservando **NB** para **prototipos**, **dispositivos con restricciones**, o **cuando el volumen de datos nuevos sea pequeño** y un bosque resulte difícil de operar — siempre validando en datos recientes por **deriva** de mercado.
+
+---
+
+```{r session_info, echo=FALSE}
+cat("Información de la sesión de R:\n")
+sessionInfo()
+```
